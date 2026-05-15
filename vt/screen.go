@@ -17,16 +17,91 @@ type Screen struct {
 	scroll uv.Rectangle
 	// scrollback is the scrollback buffer for lines scrolled off the top.
 	scrollback *Scrollback
+	// wrappedRows[y] is true if row y is an autowrap continuation source —
+	// content overflowed its rightmost column and the cursor advanced to row
+	// y+1 col 0 in autowrap mode. Length tracks buf.Height(). Synchronized
+	// with buf row movements so that when a row scrolls off into scrollback,
+	// its wrap-flag travels with it for Reflow correctness. (initech ini-szir.)
+	wrappedRows []bool
 }
 
 // NewScreen creates a new screen.
 func NewScreen(w, h int) *Screen {
 	s := Screen{
-		buf:        uv.NewRenderBuffer(w, h),
-		scrollback: NewScrollback(DefaultScrollbackSize),
+		buf:         uv.NewRenderBuffer(w, h),
+		scrollback:  NewScrollback(DefaultScrollbackSize),
+		wrappedRows: make([]bool, h),
 	}
 	s.scroll = s.buf.Bounds()
 	return &s
+}
+
+// markRowWrapped sets the wrap-continuation flag on row y. Called from
+// utf8.go::handleGrapheme at the moment an autowrap event leaves row y.
+// No-op if y is out of range or the screen has no wrap-tracking slice.
+func (s *Screen) markRowWrapped(y int) {
+	if s == nil || y < 0 || y >= len(s.wrappedRows) {
+		return
+	}
+	s.wrappedRows[y] = true
+}
+
+// clearRowWrapped resets the wrap-continuation flag on row y. Called when
+// row y's content is cleared or fully overwritten so a previous wrap mark
+// from earlier output doesn't survive into new content.
+func (s *Screen) clearRowWrapped(y int) {
+	if s == nil || y < 0 || y >= len(s.wrappedRows) {
+		return
+	}
+	s.wrappedRows[y] = false
+}
+
+// shiftWrappedRowsUp mirrors a buf DeleteLine: rows at [y+n, end) move up
+// to [y, end-n), and the bottom n rows in [end-n, end) become unmarked.
+// Used when DeleteLine pushes rows to scrollback and shifts the rest up.
+func (s *Screen) shiftWrappedRowsUp(y, n, end int) {
+	if s == nil || n <= 0 || y < 0 || y >= len(s.wrappedRows) {
+		return
+	}
+	if end > len(s.wrappedRows) {
+		end = len(s.wrappedRows)
+	}
+	if y+n >= end {
+		// Everything from y to end is being cleared.
+		for i := y; i < end; i++ {
+			s.wrappedRows[i] = false
+		}
+		return
+	}
+	copy(s.wrappedRows[y:end-n], s.wrappedRows[y+n:end])
+	for i := end - n; i < end; i++ {
+		s.wrappedRows[i] = false
+	}
+}
+
+// shiftWrappedRowsDown mirrors a buf InsertLine: rows at [y, end-n) move
+// down to [y+n, end), and the top n rows in [y, y+n) become unmarked
+// (they're freshly inserted blank lines).
+func (s *Screen) shiftWrappedRowsDown(y, n, end int) {
+	if s == nil || n <= 0 || y < 0 || y >= len(s.wrappedRows) {
+		return
+	}
+	if end > len(s.wrappedRows) {
+		end = len(s.wrappedRows)
+	}
+	if y+n >= end {
+		for i := y; i < end; i++ {
+			s.wrappedRows[i] = false
+		}
+		return
+	}
+	// Move from end of region to start to avoid overlap-overwrite.
+	for i := end - 1; i >= y+n; i-- {
+		s.wrappedRows[i] = s.wrappedRows[i-n]
+	}
+	for i := y; i < y+n; i++ {
+		s.wrappedRows[i] = false
+	}
 }
 
 // Reset resets the screen.
@@ -70,8 +145,15 @@ func (s *Screen) Height() int {
 	return s.buf.Height()
 }
 
-// Resize resizes the screen.
+// Resize resizes the screen. If the width changes and the screen has a
+// scrollback buffer, the scrollback is reflowed to the new width via
+// Scrollback.Reflow so historical content matches the new pane geometry
+// (initech ini-szir).
 func (s *Screen) Resize(width int, height int) {
+	oldWidth := 0
+	if s.buf != nil {
+		oldWidth = s.buf.Width()
+	}
 	if s.buf == nil {
 		s.buf = uv.NewRenderBuffer(width, height)
 	} else {
@@ -79,6 +161,27 @@ func (s *Screen) Resize(width int, height int) {
 		s.buf.Touched = nil
 	}
 	s.scroll = s.buf.Bounds()
+
+	// Reflow scrollback when the width actually changes.
+	if width != oldWidth && s.scrollback != nil {
+		s.scrollback.Reflow(width)
+	}
+
+	// Resize the per-row wrap-tracking slice to match the new buf height.
+	// On growth, new rows start unmarked. On shrink, lost rows' marks are
+	// dropped — those rows weren't visible anyway after the resize.
+	if cap(s.wrappedRows) >= height {
+		s.wrappedRows = s.wrappedRows[:height]
+		// Zero the (possibly recycled) tail so growing back doesn't surface
+		// stale flags.
+		if oldH := len(s.wrappedRows); oldH > 0 && height > oldH {
+			for i := oldH; i < height; i++ {
+				s.wrappedRows[i] = false
+			}
+		}
+	} else {
+		s.wrappedRows = make([]bool, height)
+	}
 }
 
 // Width returns the width of the screen.
@@ -96,11 +199,17 @@ func (s *Screen) Clear() {
 // be preserved in history.
 func (s *Screen) ClearWithScrollback() {
 	if s.scrollback != nil {
-		// Save all lines that have content before clearing
+		// Save all lines that have content before clearing. wrappedRows
+		// carries per-row autowrap-continuation status into scrollback so
+		// Reflow can reconstruct logical lines later (initech ini-szir).
 		for y := 0; y < s.buf.Height(); y++ {
 			line := s.buf.Line(y)
 			if line != nil && !s.isLineEmpty(line) {
-				s.scrollback.Push(line)
+				wrap := false
+				if y < len(s.wrappedRows) {
+					wrap = s.wrappedRows[y]
+				}
+				s.scrollback.Push(line, wrap)
 			}
 		}
 	}
@@ -333,6 +442,11 @@ func (s *Screen) InsertLine(n int) bool {
 
 	s.buf.InsertLineArea(y, n, s.blankCell(), s.scroll)
 
+	// Mirror the buf row insertion on wrappedRows: rows at [y, scroll.Max.Y-n)
+	// move down by n; the inserted blank lines [y, y+n) become unmarked.
+	// (initech ini-szir.)
+	s.shiftWrappedRowsDown(y, n, s.scroll.Max.Y)
+
 	return true
 }
 
@@ -361,9 +475,20 @@ func (s *Screen) DeleteLine(n int) bool {
 	// This captures lines that would be lost during scroll up operations.
 	if s.scrollback != nil && y == scroll.Min.Y &&
 		scroll.Min.X == 0 && scroll.Max.X == s.buf.Width() {
-		// Save lines that will be deleted
+		// Save lines that will be deleted, carrying their wrap-continuation
+		// flags from wrappedRows so Reflow can reconstruct logical lines
+		// later (initech ini-szir).
 		linesToSave := min(n, scroll.Max.Y-y)
-		s.scrollback.PushN(s.buf, y, linesToSave)
+		var wrap []bool
+		if y < len(s.wrappedRows) && y+linesToSave <= len(s.wrappedRows) {
+			wrap = s.wrappedRows[y : y+linesToSave]
+		}
+		s.scrollback.PushN(s.buf, y, linesToSave, wrap)
+
+		// Shift wrappedRows in lockstep with the buf row deletion: rows
+		// below the deleted block move up by linesToSave; the bottom
+		// linesToSave rows become fresh (unmarked).
+		s.shiftWrappedRowsUp(y, linesToSave, scroll.Max.Y)
 	}
 
 	s.buf.DeleteLineArea(y, n, s.blankCell(), scroll)
