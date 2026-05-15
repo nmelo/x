@@ -52,6 +52,12 @@ func (e *Emulator) handleGrapheme(content string, width int) {
 
 	x, y := e.scr.CursorPosition()
 	if e.atPhantom && awm {
+		// initech ini-szir: the row we're about to leave (currentY) is an
+		// autowrap continuation source. Record it BEFORE e.index() shifts
+		// the buf, so the flag is on the right physical row when that row
+		// later scrolls off into scrollback. Reflow uses these flags to
+		// reconstruct logical lines on resize.
+		e.scr.markRowWrapped(y)
 		// moves cursor down similar to [Terminal.linefeed] except it doesn't
 		// respects [ansi.LNM] mode.
 		// This will reset the phantom state i.e. pending wrap state.
