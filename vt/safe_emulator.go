@@ -30,7 +30,25 @@ func (se *SafeEmulator) Write(data []byte) (int, error) {
 	return se.Emulator.Write(data)
 }
 
-// Read reads data from the emulator in a concurrency-safe manner.
+// Read reads data from the emulator's response pipe (DA/DSR/cursor-position
+// reports written by an in-flight Write's ANSI dispatch). It deliberately
+// does NOT take se.mu, unlike every other method here.
+//
+// Read's underlying e.pr.Read blocks until a response arrives, and that
+// response can only be written from inside a concurrent Write call (which
+// holds se.mu for its entire, possibly-blocking duration). If Read also took
+// se.mu, Write could never be unblocked by a Read that can't acquire the
+// lock Write is holding -- a permanent deadlock, hit by any TUI app that
+// queries cursor position while output is also arriving (initech ini-xss5).
+// Do not "fix" this by adding the lock.
+//
+// e.closed is an atomic.Bool specifically so Read stays race-free without
+// one: safe to call concurrently with Write and Close. But Close does not
+// wait for an in-flight Read to return before it runs -- the caller must
+// ensure no goroutine is still calling Read when Close runs. Pane.Close's
+// ordering (goWg.Wait for the Read-calling goroutine to exit, only then
+// Close) is the reference pattern; RemotePane.Close sidesteps the question
+// entirely by never calling Close.
 func (se *SafeEmulator) Read(p []byte) (int, error) {
 	return se.Emulator.Read(p)
 }
