@@ -2,6 +2,7 @@ package vt
 
 import (
 	"image/color"
+	"strings"
 	"sync"
 
 	uv "github.com/charmbracelet/ultraviolet"
@@ -56,10 +57,73 @@ func (se *SafeEmulator) SetCell(x, y int, cell *uv.Cell) {
 }
 
 // CellAt retrieves a cell from the emulator in a concurrency-safe manner.
+//
+// CAUTION: the returned pointer aliases the live screen buffer. The lock is
+// released the moment CellAt returns, so any read of the pointee (e.g.
+// cell.Content) that happens after the call is UNSYNCHRONIZED against a
+// concurrent Write, and can observe a torn value (initech ini-wizq). CellAt is
+// safe ONLY when the caller holds a lock that also excludes Write — in this
+// codebase that is p.renderMu, held by both Pane.Render and Pane.readLoop's
+// call to Write. Everywhere else, use CellValueAt.
 func (se *SafeEmulator) CellAt(x, y int) *uv.Cell {
 	se.mu.RLock()
 	defer se.mu.RUnlock()
 	return se.Emulator.CellAt(x, y)
+}
+
+// CellValueAt returns a COPY of the cell at (x, y), safe for the caller to
+// retain and read after the call returns without holding any lock. ok is
+// false if the position is out of bounds (mirroring CellAt's nil return).
+//
+// This is the safe alternative to CellAt for any reader that does not already
+// hold a lock excluding concurrent Write calls. uv.Cell is composed entirely
+// of value types (string, int, and a color.Color interface over immutable
+// concrete color values), so a copy taken under se.mu.RLock stays valid
+// forever — including across a concurrent Write that mutates or relocates the
+// live cell (initech ini-wizq).
+func (se *SafeEmulator) CellValueAt(x, y int) (cell uv.Cell, ok bool) {
+	se.mu.RLock()
+	defer se.mu.RUnlock()
+	c := se.Emulator.CellAt(x, y)
+	if c == nil {
+		return uv.Cell{}, false
+	}
+	return *c, true
+}
+
+// ScrollbackCellValueAt returns a COPY of the scrollback cell at (x, y). See
+// CellValueAt: safe to read without holding any lock, unlike ScrollbackCellAt.
+func (se *SafeEmulator) ScrollbackCellValueAt(x, y int) (cell uv.Cell, ok bool) {
+	se.mu.RLock()
+	defer se.mu.RUnlock()
+	c := se.Emulator.ScrollbackCellAt(x, y)
+	if c == nil {
+		return uv.Cell{}, false
+	}
+	return *c, true
+}
+
+// RowText returns the text content of live-screen row y, cols wide, with
+// empty cells rendered as a space. The whole row is read under a SINGLE lock
+// acquisition, so the returned string cannot observe a torn write from a
+// concurrent Write call — including one that rewrites many cells at once via
+// a scroll or delete-line operation (initech ini-wizq). Prefer this over a
+// per-cell CellValueAt loop when reading a full row: one lock instead of
+// `cols` locks, and no window between cells for the row's content to change
+// out from under the reader.
+func (se *SafeEmulator) RowText(y, cols int) string {
+	se.mu.RLock()
+	defer se.mu.RUnlock()
+	var sb strings.Builder
+	for col := 0; col < cols; col++ {
+		cell := se.Emulator.CellAt(col, y)
+		if cell != nil && cell.Content != "" {
+			sb.WriteString(cell.Content)
+		} else {
+			sb.WriteByte(' ')
+		}
+	}
+	return sb.String()
 }
 
 // SendKey sends a key event to the emulator in a concurrency-safe manner.
