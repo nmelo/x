@@ -113,6 +113,15 @@ func (s *Screen) Reset() {
 	s.saved = Cursor{}
 	s.scroll = s.buf.Bounds()
 	s.buf.Touched = nil
+	// Reset calls buf.Clear() directly rather than going through
+	// ClearArea/FillArea, so it bypassed wrap-flag clearing entirely
+	// (initech ini-c8c0 DEFECT C): a full terminal reset (RIS / ESC c) left
+	// every pre-reset wrap flag in place on the now-blank screen. Dimensions
+	// are unchanged by Reset, so a fresh same-length slice mirrors
+	// NewScreen's initialization.
+	for i := range s.wrappedRows {
+		s.wrappedRows[i] = false
+	}
 }
 
 // Bounds returns the bounds of the screen.
@@ -170,11 +179,20 @@ func (s *Screen) Resize(width int, height int) {
 	// Resize the per-row wrap-tracking slice to match the new buf height.
 	// On growth, new rows start unmarked. On shrink, lost rows' marks are
 	// dropped — those rows weren't visible anyway after the resize.
+	//
+	// oldH MUST be captured BEFORE the reslice below (initech ini-c8c0
+	// DEFECT A): the previous version read it from the already-resliced
+	// s.wrappedRows, so oldH == height always and the "zero the recycled
+	// tail" branch was dead code — a shrink followed by a grow within the
+	// slice's existing capacity surfaced stale wrappedRows=true flags from
+	// before the shrink, which Scrollback.Reflow then used to wrongly join
+	// unrelated scrollback lines.
+	oldH := len(s.wrappedRows)
 	if cap(s.wrappedRows) >= height {
 		s.wrappedRows = s.wrappedRows[:height]
 		// Zero the (possibly recycled) tail so growing back doesn't surface
 		// stale flags.
-		if oldH := len(s.wrappedRows); oldH > 0 && height > oldH {
+		if height > oldH {
 			for i := oldH; i < height; i++ {
 				s.wrappedRows[i] = false
 			}
@@ -230,6 +248,7 @@ func (s *Screen) isLineEmpty(line uv.Line) bool {
 func (s *Screen) ClearArea(area uv.Rectangle) {
 	s.buf.ClearArea(area)
 	s.touchArea(area)
+	s.clearWrappedRowsInArea(area)
 }
 
 // Fill fills the screen or part of it.
@@ -241,6 +260,27 @@ func (s *Screen) Fill(c *uv.Cell) {
 func (s *Screen) FillArea(c *uv.Cell, area uv.Rectangle) {
 	s.buf.FillArea(c, area)
 	s.touchArea(area)
+	s.clearWrappedRowsInArea(area)
+}
+
+// clearWrappedRowsInArea clears the wrap-continuation flag for every row that
+// area's Y range touches, regardless of whether the fill spans the row's
+// full width (initech ini-c8c0 DEFECT B). ClearArea and FillArea are the
+// chokepoint every erase operation funnels through (ED, EL, ECH), and
+// clearRowWrapped previously had zero callers: erase handlers reused rows
+// without clearing their wrap flags, so a stale flag from earlier content
+// could survive into freshly redrawn content and cause Scrollback.Reflow to
+// wrongly join the new content with whatever preceded it.
+//
+// Clearing on ANY overlap with a row (not just a full-width fill) is safe:
+// even a partial erase touches column w-1, which is exactly where a genuine
+// wrap's trigger content lives, and a legitimate wrap flag is always
+// re-established by markRowWrapped the moment a real wrap recurs — so this
+// can never discard a flag that is still meaningful.
+func (s *Screen) clearWrappedRowsInArea(area uv.Rectangle) {
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		s.clearRowWrapped(y) // bounds-guarded; no-op outside [0, len(wrappedRows))
+	}
 }
 
 // setHorizontalMargins sets the horizontal margins.
@@ -390,6 +430,11 @@ func (s *Screen) InsertCell(n int) {
 
 	x, y := s.cur.X, s.cur.Y
 	s.buf.InsertCellArea(x, y, n, s.blankCell(), s.scroll)
+	// ICH pushes the row's rightmost n cells out past the scroll region --
+	// exactly where a genuine wrap's trigger content would live -- so any
+	// existing wrap flag no longer describes this row's content (initech
+	// ini-c8c0 DEFECT D).
+	s.clearRowWrapped(y)
 }
 
 // DeleteCell deletes n cells at the cursor position moving cells to the left.
@@ -401,6 +446,9 @@ func (s *Screen) DeleteCell(n int) {
 
 	x, y := s.cur.X, s.cur.Y
 	s.buf.DeleteCellArea(x, y, n, s.blankCell(), s.scroll)
+	// DCH shifts the row's tail left and blanks the vacated cells -- same
+	// reasoning as InsertCell above (initech ini-c8c0 DEFECT D).
+	s.clearRowWrapped(y)
 }
 
 // ScrollUp scrolls the content up n lines within the given region. Lines
