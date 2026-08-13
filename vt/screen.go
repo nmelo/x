@@ -283,14 +283,37 @@ func (s *Screen) clearWrappedRowsInArea(area uv.Rectangle) {
 	}
 }
 
-// setHorizontalMargins sets the horizontal margins.
+// setHorizontalMargins sets the horizontal margins, clamped to the buffer
+// bounds. An emulator parses input it does not control: replay produced by a
+// wider terminal (e.g. DECSLRM sized for 120 columns landing in an 80-column
+// buffer) must clamp exactly as a real terminal clamps, because s.scroll is
+// handed verbatim to ultraviolet buffer ops that trust it to be in bounds
+// (initech ini-w6z). A request that is degenerate after clamping (left >=
+// right) is ignored, matching xterm's DECSLRM handling.
 func (s *Screen) setHorizontalMargins(left, right int) {
+	bounds := s.buf.Bounds()
+	left = max(left, bounds.Min.X)
+	right = min(right, bounds.Max.X)
+	if left >= right {
+		return
+	}
 	s.scroll.Min.X = left
 	s.scroll.Max.X = right
 }
 
-// setVerticalMargins sets the vertical margins.
+// setVerticalMargins sets the vertical margins, clamped to the buffer bounds.
+// Same contract as setHorizontalMargins: oversized DECSTBM margins (a 53-row
+// replay landing in a 24-row buffer) clamp rather than poisoning s.scroll,
+// which every scroll/insert/delete geometry op passes to ultraviolet as a
+// trusted rectangle (initech ini-w6z, the window-2 crash loop). Degenerate
+// after clamping (top >= bottom) is ignored, matching xterm's DECSTBM.
 func (s *Screen) setVerticalMargins(top, bottom int) {
+	bounds := s.buf.Bounds()
+	top = max(top, bounds.Min.Y)
+	bottom = min(bottom, bounds.Max.Y)
+	if top >= bottom {
+		return
+	}
 	s.scroll.Min.Y = top
 	s.scroll.Max.Y = bottom
 }
