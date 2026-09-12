@@ -59,7 +59,18 @@ type MouseMotion = uv.MouseMotionEvent
 
 // SendMouse sends a mouse event to the terminal. This can be any kind of mouse
 // events such as [MouseClick], [MouseRelease], [MouseWheel], or [MouseMotion].
+// SendMouse sends a mouse event to the terminal.
 func (e *Emulator) SendMouse(m Mouse) {
+	if seq, ok := e.mouseSequence(m); ok {
+		_, _ = io.WriteString(e.pw, seq)
+	}
+}
+
+// mouseSequence encodes a mouse event for the terminal's current mouse modes,
+// or reports false when no mouse mode is set. Split from SendMouse for the
+// same reason keySequence is split from SendKey: the encoding needs the
+// emulator's state, the pipe write does not, and the write can block.
+func (e *Emulator) mouseSequence(m Mouse) (string, bool) {
 	// XXX: Support [Utf8ExtMouseMode], [UrxvtExtMouseMode], and
 	// [SgrPixelExtMouseMode].
 	var (
@@ -80,7 +91,7 @@ func (e *Emulator) SendMouse(m Mouse) {
 	}
 
 	if mode == nil {
-		return
+		return "", false
 	}
 
 	for _, mm := range []ansi.DECMode{
@@ -108,8 +119,9 @@ func (e *Emulator) SendMouse(m Mouse) {
 	// XXX: Support [ansi.Utf8ExtMouseMode], [ansi.UrxvtExtMouseMode], and
 	// [ansi.SgrPixelExtMouseMode].
 	case nil: // X10 mouse encoding
-		_, _ = io.WriteString(e.pw, ansi.MouseX10(b, mouse.X, mouse.Y))
+		return ansi.MouseX10(b, mouse.X, mouse.Y), true
 	case ansi.ModeMouseExtSgr: // SGR mouse encoding
-		_, _ = io.WriteString(e.pw, ansi.MouseSgr(b, mouse.X, mouse.Y, isRelease))
+		return ansi.MouseSgr(b, mouse.X, mouse.Y, isRelease), true
 	}
+	return "", false
 }

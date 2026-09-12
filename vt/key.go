@@ -22,7 +22,25 @@ const (
 type KeyPressEvent = uv.KeyPressEvent
 
 // SendKey returns the default key map.
+// SendKey sends a key event to the terminal.
 func (e *Emulator) SendKey(k uv.KeyEvent) {
+	if seq, ok := e.keySequence(k); ok {
+		io.WriteString(e.pw, seq) //nolint:errcheck,gosec
+	}
+}
+
+// keySequence encodes a key event as the bytes the terminal would receive.
+//
+// SPLIT OUT OF SendKey SO THE ENCODING CAN RUN UNDER THE EMULATOR LOCK WHILE
+// THE PIPE WRITE DOES NOT (initech ini-psjt). Encoding reads emulator state
+// (cursor-key and keypad modes) and must be consistent with it; the pipe write
+// touches no emulator state and can block indefinitely -- e.pw is an
+// unbuffered io.Pipe that completes only when a reader drains it. SafeEmulator
+// used to hold its write lock across both, so a stalled reader parked every
+// other user of the emulator behind one keystroke: in initech, the PTY reader,
+// and then the UI's main loop, for 30 hours. ok is false when the event is not
+// a key press, in which case SendKey writes nothing (unchanged behaviour).
+func (e *Emulator) keySequence(k uv.KeyEvent) (string, bool) {
 	var seq string
 
 	ack := e.isModeSet(ansi.ModeCursorKeys)    // Application cursor keys mode
@@ -297,8 +315,9 @@ func (e *Emulator) SendKey(k uv.KeyEvent) {
 			}
 		}
 
-		io.WriteString(e.pw, seq) //nolint:errcheck,gosec
+		return seq, true
 	}
+	return "", false
 }
 
 // Key codes.

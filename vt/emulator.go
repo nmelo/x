@@ -306,12 +306,16 @@ func (e *Emulator) InputPipe() io.Writer {
 // If bracketed paste mode is enabled, the text is bracketed with the
 // appropriate escape sequences.
 func (e *Emulator) Paste(text string) {
-	if e.isModeSet(ansi.ModeBracketedPaste) {
-		_, _ = io.WriteString(e.pw, ansi.BracketedPasteStart)
-		defer io.WriteString(e.pw, ansi.BracketedPasteEnd) //nolint:errcheck
-	}
+	_, _ = io.WriteString(e.pw, e.pasteSequence(text))
+}
 
-	_, _ = io.WriteString(e.pw, text)
+// pasteSequence wraps text in bracketed-paste markers when that mode is set.
+// The mode read is the only part that needs the emulator's state.
+func (e *Emulator) pasteSequence(text string) string {
+	if e.isModeSet(ansi.ModeBracketedPaste) {
+		return ansi.BracketedPasteStart + text + ansi.BracketedPasteEnd
+	}
+	return text
 }
 
 // SendText sends arbitrary text to the terminal.

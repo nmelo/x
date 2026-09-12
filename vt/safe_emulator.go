@@ -2,6 +2,7 @@ package vt
 
 import (
 	"image/color"
+	"io"
 	"strings"
 	"sync"
 
@@ -145,31 +146,83 @@ func (se *SafeEmulator) RowText(y, cols int) string {
 }
 
 // SendKey sends a key event to the emulator in a concurrency-safe manner.
+//
+// THE LOCK COVERS THE ENCODING, NOT THE PIPE WRITE (initech ini-psjt). The
+// input pipe is unbuffered: a write completes only when something reads the
+// other end. Holding se.mu across it meant that whenever the pipe's reader
+// stalled, this goroutine sat on the lock indefinitely and every reader and
+// writer of the emulator queued behind a single keystroke -- in initech, the
+// goroutine feeding the emulator from the PTY (so the child stopped being
+// drained, which is what kept the pipe's reader stalled) and then the UI's
+// main loop, for 30 hours. Encoding is a read of emulator state, so it takes
+// the read lock; the write touches no emulator state and takes none.
 func (se *SafeEmulator) SendKey(key uv.KeyEvent) {
-	se.mu.Lock()
-	defer se.mu.Unlock()
-	se.Emulator.SendKey(key)
+	se.mu.RLock()
+	seq, ok := se.Emulator.keySequence(key)
+	se.mu.RUnlock()
+	if ok {
+		io.WriteString(se.Emulator.pw, seq) //nolint:errcheck,gosec
+	}
 }
 
 // SendMouse sends a mouse event to the emulator in a concurrency-safe manner.
+// Lock covers the encoding only; see SendKey.
 func (se *SafeEmulator) SendMouse(mouse uv.MouseEvent) {
-	se.mu.Lock()
-	defer se.mu.Unlock()
-	se.Emulator.SendMouse(mouse)
+	se.mu.RLock()
+	seq, ok := se.Emulator.mouseSequence(mouse)
+	se.mu.RUnlock()
+	if ok {
+		_, _ = io.WriteString(se.Emulator.pw, seq)
+	}
 }
 
 // SendText sends text input to the emulator in a concurrency-safe manner.
+//
+// No lock: a plain pipe write reads no emulator state, and holding the lock
+// across a write that can block is the inversion SendKey describes.
 func (se *SafeEmulator) SendText(text string) {
-	se.mu.Lock()
-	defer se.mu.Unlock()
 	se.Emulator.SendText(text)
 }
 
 // Paste pastes text into the emulator in a concurrency-safe manner.
+// Lock covers the bracketed-paste mode read only; see SendKey.
 func (se *SafeEmulator) Paste(text string) {
-	se.mu.Lock()
-	defer se.mu.Unlock()
-	se.Emulator.Paste(text)
+	se.mu.RLock()
+	seq := se.Emulator.pasteSequence(text)
+	se.mu.RUnlock()
+	_, _ = io.WriteString(se.Emulator.pw, seq)
+}
+
+// TryRows returns every screen row's text, or false WITHOUT BLOCKING when the
+// emulator's lock is held.
+//
+// For callers that must never wait on an emulator -- initech's UI main loop
+// reads every pane's screen once a second, and a pane whose lock is held by a
+// stalled writer must cost that loop nothing (ini-psjt). One TryRLock covers
+// all rows on purpose: RWMutex prefers a queued writer, so a caller that held
+// the read lock and then called RowText (which takes it again) would deadlock
+// against any writer that arrived in between.
+func (se *SafeEmulator) TryRows() ([]string, bool) {
+	if !se.mu.TryRLock() {
+		return nil, false
+	}
+	defer se.mu.RUnlock()
+	cols, height := se.Emulator.Width(), se.Emulator.Height()
+	rows := make([]string, height)
+	var sb strings.Builder
+	for y := 0; y < height; y++ {
+		sb.Reset()
+		for col := 0; col < cols; col++ {
+			cell := se.Emulator.CellAt(col, y)
+			if cell != nil && cell.Content != "" {
+				sb.WriteString(cell.Content)
+			} else {
+				sb.WriteByte(' ')
+			}
+		}
+		rows[y] = sb.String()
+	}
+	return rows, true
 }
 
 // SetForegroundColor sets the foreground color in a concurrency-safe manner.
