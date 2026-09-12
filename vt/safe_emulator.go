@@ -193,6 +193,16 @@ func (se *SafeEmulator) Paste(text string) {
 	_, _ = io.WriteString(se.Emulator.pw, seq)
 }
 
+// TryRLock acquires the read lock only if it is free right now, and reports
+// whether it did. Pair with RUnlock. For callers that must never wait on the
+// emulator -- initech's UI main loop -- who then read through the embedded
+// Emulator's UNLOCKED methods inside the region: a second RLock behind a queued
+// writer would deadlock, so nothing inside the region may take this lock again.
+func (se *SafeEmulator) TryRLock() bool { return se.mu.TryRLock() }
+
+// RUnlock releases a read lock taken with TryRLock.
+func (se *SafeEmulator) RUnlock() { se.mu.RUnlock() }
+
 // TryRows returns every screen row's text, or false WITHOUT BLOCKING when the
 // emulator's lock is held.
 //
