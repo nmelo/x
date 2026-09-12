@@ -203,6 +203,18 @@ func (se *SafeEmulator) TryRLock() bool { return se.mu.TryRLock() }
 // RUnlock releases a read lock taken with TryRLock.
 func (se *SafeEmulator) RUnlock() { se.mu.RUnlock() }
 
+// TryLock acquires the WRITE lock only if it is free right now, and reports
+// whether it did. Pair with Unlock. Same contract as TryRLock: inside the
+// region read and mutate through the embedded Emulator's unlocked methods.
+func (se *SafeEmulator) TryLock() bool { return se.mu.TryLock() }
+
+// Lock acquires the write lock, waiting for it. For callers that may wait on
+// the emulator (never the UI main loop). Pair with Unlock.
+func (se *SafeEmulator) Lock() { se.mu.Lock() }
+
+// Unlock releases a write lock taken with TryLock or Lock.
+func (se *SafeEmulator) Unlock() { se.mu.Unlock() }
+
 // TryRows returns every screen row's text, or false WITHOUT BLOCKING when the
 // emulator's lock is held.
 //
