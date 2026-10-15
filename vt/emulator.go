@@ -85,6 +85,12 @@ func NewEmulator(w, h int) *Emulator {
 	t := new(Emulator)
 	t.scrs[0] = *NewScreen(w, h)
 	t.scrs[1] = *NewScreen(w, h)
+	// The alternate (fullscreen) screen keeps no history (initech
+	// ini-pqdy.9): nothing reads it -- Scrollback returns the main screen's,
+	// and a fullscreen program owns its own wheel -- so a buffer here only
+	// filled toward the 10,000-line cap unseen. Every push and reflow is
+	// already guarded for a nil scrollback, as other terminals behave.
+	t.scrs[1].SetScrollback(nil)
 	t.scr = &t.scrs[0]
 	t.scrs[0].cb = &t.cb
 	t.scrs[1].cb = &t.cb
